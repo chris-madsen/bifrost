@@ -454,6 +454,13 @@ func makeRequestWithDoFunc(ctx context.Context, do func() error) (time.Duration,
 		// Single accumulation point for every unary provider call.
 		schemas.AddUpstreamLatency(ctx, latency)
 		if err != nil {
+			// An authorizer can time out independently of the request context.
+			// Preserve its typed denial (and AllowFallbacks=false) before examining
+			// any underlying cancellation, timeout, or network error cause.
+			var physicalSendError *PhysicalSendAuthorizationError
+			if errors.As(err, &physicalSendError) {
+				return latency, SetErrorLatency(NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), latency), noop
+			}
 			if errors.Is(err, context.Canceled) {
 				return latency, &schemas.BifrostError{
 					IsBifrostError: false,
