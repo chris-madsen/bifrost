@@ -1245,6 +1245,45 @@ func TestContextTransport_PhysicalSendDenialWritesNoRequestBytes(t *testing.T) {
 	}
 }
 
+// A request still needs physical-send authorization when its context is
+// explicitly detached from cancellation (Done() == nil).
+func TestContextTransport_PhysicalSendGuardWithoutCancelContextDeniesBeforeDial(t *testing.T) {
+	var authorizerCalls atomic.Int32
+	root := physicalSendTestContext(t, func(context.Context, schemas.PhysicalSendAttempt) error {
+		authorizerCalls.Add(1)
+		return NewPhysicalSendAuthorizationError(http.StatusForbidden, "POLICY_DENIED", nil)
+	}, 1<<20)
+	defer root.Cancel()
+	ctx := context.WithoutCancel(root)
+	if ctx.Done() != nil {
+		t.Fatal("WithoutCancel unexpectedly returned a cancellation channel")
+	}
+	srv := newScriptedServer(t, func(_ net.Conn, _ *bufio.Reader) {})
+	client := srv.client(5 * time.Second)
+	req := physicalSendRequest("http://scripted/v1/responses", `{"model":"gpt-test","input":"hello"}`)
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+	wait()
+	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("authorization denial = %#v, want HTTP 403", bifrostErr)
+	}
+	if bifrostErr.AllowFallbacks == nil || *bifrostErr.AllowFallbacks {
+		t.Fatalf("authorization denial allowed fallback: %#v", bifrostErr.AllowFallbacks)
+	}
+	if got := authorizerCalls.Load(); got != 1 {
+		t.Fatalf("authorizer calls = %d, want 1", got)
+	}
+	if got := srv.accepted.Load(); got != 0 {
+		t.Fatalf("denied request opened %d provider connections", got)
+	}
+	if _, stillBound := requestContexts.Load(req); stillBound {
+		t.Fatal("request binding was not removed after client.Do completed")
+	}
+}
+
 func TestContextTransport_RequiredGuardDeniesUnguardedInternalChildBeforeDial(t *testing.T) {
 	var authorizerCalls atomic.Int32
 	root := physicalSendTestContext(t, func(context.Context, schemas.PhysicalSendAttempt) error {
