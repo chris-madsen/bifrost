@@ -1284,6 +1284,23 @@ func TestContextTransport_PhysicalSendGuardWithoutCancelContextDeniesBeforeDial(
 	}
 }
 
+func TestPhysicalSendAuthorizerTimeoutMustNotAllowFallback(t *testing.T) {
+	ctx := context.Background()
+	_, result, wait := makeRequestWithDoFunc(ctx, func() error {
+		return NewPhysicalSendAuthorizationError(http.StatusServiceUnavailable, "AUTHORIZER_UNAVAILABLE", context.DeadlineExceeded)
+	})
+	wait()
+	if result == nil || result.StatusCode == nil || *result.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("authorization timeout = %#v, want HTTP 503 rather than 504", result)
+	}
+	if result.AllowFallbacks == nil || *result.AllowFallbacks {
+		t.Fatalf("authorization timeout allowed provider fallback: %#v", result.AllowFallbacks)
+	}
+	if result.Type == nil || *result.Type != "AUTHORIZER_UNAVAILABLE" {
+		t.Fatalf("authorization timeout lost reason code: %#v", result.Type)
+	}
+}
+
 func TestContextTransport_RequiredGuardDeniesUnguardedInternalChildBeforeDial(t *testing.T) {
 	var authorizerCalls atomic.Int32
 	root := physicalSendTestContext(t, func(context.Context, schemas.PhysicalSendAttempt) error {
