@@ -1245,6 +1245,62 @@ func TestContextTransport_PhysicalSendDenialWritesNoRequestBytes(t *testing.T) {
 	}
 }
 
+// A request still needs physical-send authorization when its context is
+// explicitly detached from cancellation (Done() == nil).
+func TestContextTransport_PhysicalSendGuardWithoutCancelContextDeniesBeforeDial(t *testing.T) {
+	var authorizerCalls atomic.Int32
+	root := physicalSendTestContext(t, func(context.Context, schemas.PhysicalSendAttempt) error {
+		authorizerCalls.Add(1)
+		return NewPhysicalSendAuthorizationError(http.StatusForbidden, "POLICY_DENIED", nil)
+	}, 1<<20)
+	defer root.Cancel()
+	ctx := context.WithoutCancel(root)
+	if ctx.Done() != nil {
+		t.Fatal("WithoutCancel unexpectedly returned a cancellation channel")
+	}
+	srv := newScriptedServer(t, func(_ net.Conn, _ *bufio.Reader) {})
+	client := srv.client(5 * time.Second)
+	req := physicalSendRequest("http://scripted/v1/responses", `{"model":"gpt-test","input":"hello"}`)
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+	wait()
+	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("authorization denial = %#v, want HTTP 403", bifrostErr)
+	}
+	if bifrostErr.AllowFallbacks == nil || *bifrostErr.AllowFallbacks {
+		t.Fatalf("authorization denial allowed fallback: %#v", bifrostErr.AllowFallbacks)
+	}
+	if got := authorizerCalls.Load(); got != 1 {
+		t.Fatalf("authorizer calls = %d, want 1", got)
+	}
+	if got := srv.accepted.Load(); got != 0 {
+		t.Fatalf("denied request opened %d provider connections", got)
+	}
+	if _, stillBound := requestContexts.Load(req); stillBound {
+		t.Fatal("request binding was not removed after client.Do completed")
+	}
+}
+
+func TestPhysicalSendAuthorizerTimeoutMustNotAllowFallback(t *testing.T) {
+	ctx := context.Background()
+	_, result, wait := makeRequestWithDoFunc(ctx, func() error {
+		return NewPhysicalSendAuthorizationError(http.StatusServiceUnavailable, "AUTHORIZER_UNAVAILABLE", context.DeadlineExceeded)
+	})
+	wait()
+	if result == nil || result.StatusCode == nil || *result.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("authorization timeout = %#v, want HTTP 503 rather than 504", result)
+	}
+	if result.AllowFallbacks == nil || *result.AllowFallbacks {
+		t.Fatalf("authorization timeout allowed provider fallback: %#v", result.AllowFallbacks)
+	}
+	if result.Type == nil || *result.Type != "AUTHORIZER_UNAVAILABLE" {
+		t.Fatalf("authorization timeout lost reason code: %#v", result.Type)
+	}
+}
+
 func TestContextTransport_RequiredGuardDeniesUnguardedInternalChildBeforeDial(t *testing.T) {
 	var authorizerCalls atomic.Int32
 	root := physicalSendTestContext(t, func(context.Context, schemas.PhysicalSendAttempt) error {
@@ -1356,13 +1412,14 @@ func TestContextTransport_PhysicalSendAuthorizesEachSerializedRequest(t *testing
 				return
 			}
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			wire := make([]byte, 8192)
-			n, readErr := conn.Read(wire)
-			if n > 0 {
-				received <- string(wire[:n])
-			} else if readErr != nil {
+			request := fasthttp.AcquireRequest()
+			readErr := request.Read(bufio.NewReader(conn))
+			if readErr == nil {
+				received <- string(request.Body())
+			} else {
 				received <- "read-error:" + readErr.Error()
 			}
+			fasthttp.ReleaseRequest(request)
 			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 			_ = conn.Close()
 		}
@@ -1540,6 +1597,22 @@ func TestContextTransport_PhysicalSendGuardRejectsOneShotBodyBeforeRequestBytes(
 	case wire := <-received:
 		t.Fatalf("provider received unexpected bytes for unsupported body: %q", wire)
 	default:
+	}
+}
+
+func TestPhysicalSendBufferedBodyOverLimitRejectedBeforeCopy(t *testing.T) {
+	req := physicalSendRequest("https://api.openai.com/v1/responses", strings.Repeat("x", 2048))
+	defer fasthttp.ReleaseRequest(req)
+	wire, body, err := stagePhysicalSendRequest(req, 1024)
+	var authErr *PhysicalSendAuthorizationError
+	if !errors.As(err, &authErr) || authErr.StatusCode != http.StatusRequestEntityTooLarge || authErr.ReasonCode != "REQUEST_TOO_LARGE" {
+		t.Fatalf("oversized buffered request error = %v, want REQUEST_TOO_LARGE", err)
+	}
+	if !errors.Is(err, ErrPhysicalSendRequestTooLarge) {
+		t.Fatalf("oversized buffered request lost size-limit sentinel: %v", err)
+	}
+	if wire != nil || body != nil {
+		t.Fatal("oversized buffered request returned staged request bytes")
 	}
 }
 

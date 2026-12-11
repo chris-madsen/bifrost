@@ -154,6 +154,11 @@ func stagePhysicalSendRequest(req *fasthttp.Request, limit int) (wire, body []by
 	if req == nil || limit <= 0 || req.IsBodyStream() {
 		return nil, nil, NewPhysicalSendAuthorizationError(501, "UNSUPPORTED_REQUEST_BODY", nil)
 	}
+	// Reject buffered bodies before CopyTo allocates another full body copy.
+	// The serialized-size check below still catches oversized headers.
+	if len(req.Body()) > limit {
+		return nil, nil, NewPhysicalSendAuthorizationError(413, "REQUEST_TOO_LARGE", ErrPhysicalSendRequestTooLarge)
+	}
 	out := fasthttp.AcquireRequest()
 	defer func() {
 		zeroBytes(out.Body())
