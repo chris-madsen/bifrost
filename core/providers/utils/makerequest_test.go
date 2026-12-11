@@ -1412,13 +1412,14 @@ func TestContextTransport_PhysicalSendAuthorizesEachSerializedRequest(t *testing
 				return
 			}
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			wire := make([]byte, 8192)
-			n, readErr := conn.Read(wire)
-			if n > 0 {
-				received <- string(wire[:n])
-			} else if readErr != nil {
+			request := fasthttp.AcquireRequest()
+			readErr := request.Read(bufio.NewReader(conn))
+			if readErr == nil {
+				received <- string(request.Body())
+			} else {
 				received <- "read-error:" + readErr.Error()
 			}
+			fasthttp.ReleaseRequest(request)
 			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 			_ = conn.Close()
 		}
