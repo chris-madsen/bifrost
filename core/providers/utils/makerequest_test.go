@@ -1599,6 +1599,22 @@ func TestContextTransport_PhysicalSendGuardRejectsOneShotBodyBeforeRequestBytes(
 	}
 }
 
+func TestPhysicalSendBufferedBodyOverLimitRejectedBeforeCopy(t *testing.T) {
+	req := physicalSendRequest("https://api.openai.com/v1/responses", strings.Repeat("x", 2048))
+	defer fasthttp.ReleaseRequest(req)
+	wire, body, err := stagePhysicalSendRequest(req, 1024)
+	var authErr *PhysicalSendAuthorizationError
+	if !errors.As(err, &authErr) || authErr.StatusCode != http.StatusRequestEntityTooLarge || authErr.ReasonCode != "REQUEST_TOO_LARGE" {
+		t.Fatalf("oversized buffered request error = %v, want REQUEST_TOO_LARGE", err)
+	}
+	if !errors.Is(err, ErrPhysicalSendRequestTooLarge) {
+		t.Fatalf("oversized buffered request lost size-limit sentinel: %v", err)
+	}
+	if wire != nil || body != nil {
+		t.Fatal("oversized buffered request returned staged request bytes")
+	}
+}
+
 func TestContextTransport_PhysicalSendGuardRejectsOversizeBeforeRequestBytes(t *testing.T) {
 	authorizerCalls := atomic.Int32{}
 	received := make(chan []byte, 1)
